@@ -9,6 +9,12 @@ A release is built by pushing a tag `vX.Y.Z`; its notes are the matching section
 - Native macOS client for Apple Silicon (macOS 14 or later), built from source: see [docs/macOS](docs/macOS/README.md).
   Contributed by [VibePackr](https://github.com/VibePackr) in #1. The Windows client is unchanged.
 
+### Fixed
+- macOS: **Start all** checks the server sign-in once instead of once per direction, a rejected sign-in stops instead of
+  reconnecting forever, and the alert offers the on-device engine. By [VibePackr](https://github.com/VibePackr) in #2.
+- macOS: the shared board page and its scripts keep loading while all 16 board connections are in use.
+  By [VibePackr](https://github.com/VibePackr) in #3.
+
 ## [0.2.0] - 2026-12-23
 
 ### Added

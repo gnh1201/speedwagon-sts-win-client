@@ -184,6 +184,8 @@ internal sealed class MacClient
                         Post("finished", job);
                         if (job == "install") Post("installation", Installation());
                         if (job == "login") Account();
+                        // The alert offers the local engine only while no job is active, so report this last.
+                        if (message.Str("denied") is { } refusal) Post("accessRequired", refusal);
                         break;
                     case "install": case "login": case "health": case "preview": case "replay":
                         if (_jobs.ContainsKey(action)) break;
@@ -278,6 +280,7 @@ internal sealed class MacClient
 
     async Task RunJob(string job, JsonObject m, AppSettings snapshot, CancellationToken ct)
     {
+        string? denied = null;
         try
         {
             switch (job)
@@ -323,8 +326,9 @@ internal sealed class MacClient
             }
         }
         catch (OperationCanceledException) when (ct.IsCancellationRequested) { }
-        catch (Exception e) { Post(e is AccessDeniedException ? "accessRequired" : "error", e.Message); }
-        finally { _requests.Writer.TryWrite(JsonSerializer.Serialize(new { action = "finished", job })); }
+        catch (AccessDeniedException e) { denied = e.Message; }
+        catch (Exception e) { Post("error", e.Message); }
+        finally { _requests.Writer.TryWrite(JsonSerializer.Serialize(new { action = "finished", job, denied })); }
     }
 
     async Task Start(int id, bool single, ServerApi? server, Guid? group = null)

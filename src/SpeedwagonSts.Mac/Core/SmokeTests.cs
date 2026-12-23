@@ -178,6 +178,10 @@ internal static partial class SmokeTests
             {
                 for (int i = 0; i < 14; i++) extraPeers.Add(await Join(board.ViewLink, "view"));
                 Check((await http.GetStringAsync(origin + "/Room.js", ct)).Length > 300, "Static asset starved by active sockets");
+                bool full = false;
+                try { extraPeers.Add(await Join(board.ViewLink, "view")); }
+                catch (WebSocketException) { full = true; }
+                Check(full, "17th board connection accepted");
             }
             finally { foreach (var peer in extraPeers) peer.Dispose(); }
             while (board.Count > 2) await Task.Delay(10, ct);
