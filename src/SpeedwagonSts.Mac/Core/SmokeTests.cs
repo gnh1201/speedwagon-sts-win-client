@@ -158,6 +158,29 @@ internal static partial class SmokeTests
             }
             foreach (var file in new[] { "Board.js", "Room.js", "Talk.js", "Microphone.js" })
                 Check((await http.GetStringAsync(origin + "/" + file, ct)).Length > 300, "Board script " + file);
+            using (var bad = new ClientWebSocket())
+            {
+                bad.Options.Proxy = null;
+                bad.Options.SetRequestHeader("Origin", origin);
+                await bad.ConnectAsync(new Uri("ws://" + page.Authority + "/board"), ct);
+                await bad.SendAsync(Encoding.ASCII.GetBytes(new string('0', 48)).AsMemory(), WebSocketMessageType.Text, true, ct);
+                bool rejected = false;
+                try
+                {
+                    var reply = await bad.ReceiveAsync(new byte[16].AsMemory(), ct);
+                    rejected = reply.MessageType == WebSocketMessageType.Close || reply.Count == 0;
+                }
+                catch (WebSocketException) { rejected = true; }
+                Check(rejected, "Invalid board key accepted");
+            }
+            var extraPeers = new List<ClientWebSocket>();
+            try
+            {
+                for (int i = 0; i < 14; i++) extraPeers.Add(await Join(board.ViewLink, "view"));
+                Check((await http.GetStringAsync(origin + "/Room.js", ct)).Length > 300, "Static asset starved by active sockets");
+            }
+            finally { foreach (var peer in extraPeers) peer.Dispose(); }
+            while (board.Count > 2) await Task.Delay(10, ct);
             await CheckConference(board, read, write, replies, ct);
             const string stroke = """{"color":2,"width":5,"points":[[0,0.3],[0.4,1]]}""";
             await read.SendAsync(Encoding.UTF8.GetBytes(stroke).AsMemory(), WebSocketMessageType.Text, true, ct);

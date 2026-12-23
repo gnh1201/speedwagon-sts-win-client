@@ -25,10 +25,13 @@ internal sealed partial class BoardServer
         .ToDictionary(name => "/" + name, Resource);
     readonly string _viewer = RandomNumberGenerator.GetHexString(48);
     readonly string _editor = RandomNumberGenerator.GetHexString(48);
+    readonly byte[] _viewerBytes;
+    readonly byte[] _editorBytes;
     readonly ConcurrentDictionary<WebSocket, BoardPeer> _clients = new();
     readonly object _gate = new();
     string? _session;
     bool _multi;
+    readonly SemaphoreSlim _httpCapacity = new(32);
     readonly SemaphoreSlim _capacity = new(16);
     readonly CancellationTokenSource _stop = new();
     readonly Action<string, object> _notify;
@@ -41,6 +44,8 @@ internal sealed partial class BoardServer
     public BoardServer(Action<string, object> notify, bool korean,
                        Func<short[]?, string, CancellationToken, Task<string>>? prepare = null)
     {
+        _viewerBytes = Encoding.ASCII.GetBytes(_viewer);
+        _editorBytes = Encoding.ASCII.GetBytes(_editor);
         _prepare = prepare;
         _notify = notify;
         _korean = korean;
@@ -146,14 +151,30 @@ internal sealed partial class BoardServer
     {
         var ct = _stop.Token;
         if (internet && !IPAddress.IsLoopback(address)) throw new ArgumentException("Loopback required");
-        using var probe = new TcpListener(address, 0);
-        probe.Start();
-        int port = ((IPEndPoint)probe.LocalEndpoint).Port;
-        probe.Stop();
-        string local = $"http://{address}:{port}";
-        using var listener = new HttpListener();
-        listener.Prefixes.Add(local + "/");
-        listener.Start();
+        HttpListener? listener = null;
+        int port = 0;
+        string local = "";
+        for (int attempt = 0; attempt < 5; attempt++)
+        {
+            using var probe = new TcpListener(address, 0);
+            probe.Start();
+            port = ((IPEndPoint)probe.LocalEndpoint).Port;
+            probe.Stop();
+            local = $"http://{address}:{port}";
+            var candidate = new HttpListener();
+            candidate.Prefixes.Add(local + "/");
+            try
+            {
+                candidate.Start();
+                listener = candidate;
+                break;
+            }
+            catch (HttpListenerException) when (attempt < 4)
+            {
+                candidate.Close();
+            }
+        }
+        if (listener == null) throw new HttpListenerException(48, "Could not bind a local board port.");
         Process? tunnel = null;
         try
         {
@@ -192,7 +213,7 @@ internal sealed partial class BoardServer
             while (!ct.IsCancellationRequested)
             {
                 var context = await listener.GetContextAsync().WaitAsync(ct);
-                if (!_capacity.Wait(0)) { Refuse(context.Response); continue; }
+                if (!_httpCapacity.Wait(0)) { Refuse(context.Response); continue; }
                 _ = Serve(context, ct);
             }
         }
@@ -222,6 +243,8 @@ internal sealed partial class BoardServer
         var request = ctx.Request;
         var response = ctx.Response;
         WebSocket? socket = null;
+        bool holdsHttp = true;
+        bool holdsWs = false;
         try
         {
             response.Headers["Cache-Control"] = "no-store";
@@ -242,15 +265,20 @@ internal sealed partial class BoardServer
             }
             if (request.Url?.AbsolutePath != "/board" || !request.IsWebSocketRequest
                 || request.Headers["Origin"] != _origin) { response.StatusCode = 403; return; }
+            if (!_capacity.Wait(0)) { response.StatusCode = 503; return; }
+            holdsWs = true;
+            _httpCapacity.Release();
+            holdsHttp = false;
             socket = (await ctx.AcceptWebSocketAsync(null).WaitAsync(ct)).WebSocket;
             using var lifetime = CancellationTokenSource.CreateLinkedTokenSource(ct);
             lifetime.CancelAfter(TimeSpan.FromSeconds(8));
             var buffer = new byte[8192];
             int size = await Receive(socket, buffer, lifetime.Token);
             if (size != 48) return;
-            var key = Encoding.ASCII.GetString(buffer, 0, size);
-            bool editor = key == _editor;
-            if (!editor && key != _viewer) return;
+            var keySpan = buffer.AsSpan(0, size);
+            bool editor = CryptographicOperations.FixedTimeEquals(keySpan, _editorBytes);
+            bool viewer = CryptographicOperations.FixedTimeEquals(keySpan, _viewerBytes);
+            if (!editor && !viewer) return;
             await socket.SendAsync(Encoding.ASCII.GetBytes(editor ? "draw" : "view").AsMemory(), WebSocketMessageType.Text, true, lifetime.Token);
             lifetime.CancelAfter(Timeout.Infinite);
             var peer = new BoardPeer(Interlocked.Increment(ref _serial));
@@ -287,7 +315,8 @@ internal sealed partial class BoardServer
                 socket.Dispose();
             }
             else { try { response.Close(); } catch { } }
-            _capacity.Release();
+            if (holdsHttp) _httpCapacity.Release();
+            if (holdsWs) _capacity.Release();
         }
     }
 
