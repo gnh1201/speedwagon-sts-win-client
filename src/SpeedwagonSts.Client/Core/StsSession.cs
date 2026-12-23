@@ -39,6 +39,8 @@ public sealed class StsSession : IStsSession
     /// </summary>
     static readonly HttpMessageInvoker NoRedirect = new(new SocketsHttpHandler { AllowAutoRedirect = false, UseCookies = false });
 #if MACOS
+    // Only the Mac Access client opts into stopping on an authentication rejection.
+    internal Action<string>? AccessRejected { get; init; }
     static readonly HttpMessageInvoker Loopback = new(new SocketsHttpHandler { UseProxy = false, AllowAutoRedirect = false, UseCookies = false });
 #endif
 
@@ -147,12 +149,26 @@ public sealed class StsSession : IStsSession
                     RaiseLog(string.Format(Strings.LogDisconnected, ex.Message));
                 }
                 try { await Task.WhenAll(recv, send, keep).ConfigureAwait(false); } catch { /* already reported */ }
+#if MACOS
+                if (ws.CloseStatus == WebSocketCloseStatus.PolicyViolation && AccessRejected != null)
+                {
+                    Safe(() => AccessRejected(CloudflareAccess.AuthClosed(_access)));
+                    break;
+                }
+#endif
             }
             catch (OperationCanceledException) when (ct.IsCancellationRequested) { break; }
             catch (Exception) when (ws.HttpStatusCode != 0 &&
                 CloudflareAccess.AuthFailure(ws.HttpStatusCode, Location(ws), _access) is { } authError)
             {
                 RaiseLog(Strings.LogConnectFailedPrefix + authError);
+#if MACOS
+                if (AccessRejected != null)
+                {
+                    Safe(() => AccessRejected(authError));
+                    break;
+                }
+#endif
             }
             catch (Exception ex)
             {

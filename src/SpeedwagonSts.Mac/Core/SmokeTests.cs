@@ -40,8 +40,40 @@ internal static partial class SmokeTests
         Console.WriteLine("PASS · Cloudflare Access · " + typeof(NaCl.Curve25519XSalsa20Poly1305).Assembly.GetName().Name);
     }
 
+    // Exercise the same selection path as start, preview and server health
+    // without opening a device, the network or the real Keychain.
+    static void EngineSelection()
+    {
+        int reads = 0;
+        CloudflareAccess? Missing() { reads++; return null; }
+        var settings = new AppSettings();
+        Check(settings.EngineMode == "local", "Clean install must start locally");
+        foreach (var mode in new[] { "local", "", "unknown" })
+        {
+            settings.EngineMode = mode;
+            MacClient.NormalizeEngine(settings);
+            Check(settings.EngineMode == "local" && !MacClient.UsesAccess(settings) &&
+                  MacClient.ResolveServer(settings, Missing) == null && reads == 0, "Local route queried Access");
+        }
+        settings.EngineMode = "server";
+        settings.ServerUrl = "http://127.0.0.1:8000";
+        Check(!MacClient.UsesAccess(settings) && MacClient.ResolveServer(settings, Missing)?.BaseUri.IsLoopback == true &&
+              reads == 0, "Independent server queried Access");
+
+        settings.ServerUrl = AppSettings.DefaultServerUrl;
+        Check(MacClient.UsesAccess(settings), "Default server lost Access");
+        bool rejected = false;
+        try { MacClient.ResolveServer(settings, Missing); }
+        catch (AccessDeniedException) { rejected = true; }
+        Check(rejected && reads == 1, "Expected one sign-in check");
+        settings.EngineMode = "local";
+        Check(MacClient.ResolveServer(settings, Missing) == null && reads == 1, "Local switch retried login");
+        Console.WriteLine("PASS · local, custom server and Access engine selection (offline)");
+    }
+
     public static async Task BasicAsync()
     {
+        EngineSelection();
         AccessComponent();
         foreach (var phrase in new[] { "bigger.", "The weather over there.", "over there.", "The weather over there, bigger." })
             Check(LocalEngineHost.TranscriptLanguage(phrase, "ko") == "en", phrase);
@@ -141,6 +173,49 @@ internal static partial class SmokeTests
         Console.WriteLine("PASS · board page, simultaneous viewer and editor, frames, role enforcement, pen and disconnect");
     }
 
+    static async Task RejectionAsync(HttpListener listener, Uri uri, CancellationToken ct)
+    {
+        // Never send credentials. The loopback listener plays both the upgrade
+        // and the established connection paths, including one transient outage.
+        foreach (int status in new[] { 302, 401, 403, 1008 })
+        {
+            var stopped = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            int rejections = 0, retries = 0;
+            await using var session = new StsSession(uri, new PipelineSettings().ToConfigMessage)
+            {
+                AccessRejected = _ => Interlocked.Increment(ref rejections)
+            };
+            session.StateChanged += state =>
+            {
+                if (state == ConnectionState.Reconnecting) Interlocked.Increment(ref retries);
+                if (state == ConnectionState.Stopped) stopped.TrySetResult();
+            };
+            session.Start();
+            if (status == 403)
+            {
+                var unavailable = await listener.GetContextAsync().WaitAsync(ct);
+                unavailable.Response.StatusCode = 503;
+                unavailable.Response.Close();
+            }
+            var attempt = await listener.GetContextAsync().WaitAsync(ct);
+            if (status == 1008)
+            {
+                using var socket = (await attempt.AcceptWebSocketAsync(null).WaitAsync(ct)).WebSocket;
+                await socket.CloseOutputAsync(WebSocketCloseStatus.PolicyViolation, "sign-in required", ct);
+                await stopped.Task.WaitAsync(TimeSpan.FromSeconds(4), ct);
+            }
+            else
+            {
+                attempt.Response.StatusCode = status;
+                if (status == 302) attempt.Response.RedirectLocation = "https://login.cloudflareaccess.com/";
+                attempt.Response.Close();
+                await stopped.Task.WaitAsync(TimeSpan.FromSeconds(4), ct);
+            }
+            Check(rejections == 1 && retries == (status == 403 ? 1 : 0), $"Retry policy for {status}: {rejections}/{retries}");
+        }
+        Console.WriteLine("PASS · no retry after 302/401/403/1008, transient 503 reconnects (loopback)");
+    }
+
     static async Task ServerAsync()
     {
         using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(30));
@@ -152,6 +227,7 @@ internal static partial class SmokeTests
         using var server = new HttpListener();
         server.Prefixes.Add($"http://127.0.0.1:{port}/");
         server.Start();
+        await RejectionAsync(server, new ServerApi($"http://127.0.0.1:{port}").WebSocketUri, ct);
         var settings = new PipelineSettings { SourceLang = "ko" };
         await using var session = new StsSession(new ServerApi($"http://127.0.0.1:{port}").WebSocketUri, settings.ToConfigMessage);
         session.Log += Console.WriteLine;

@@ -74,6 +74,9 @@ struct ContentView: View {
         .alert(t("통역 알림", "Speedwagon STS"), isPresented: Binding(
             get: { model.lastError != nil && !editDirection },
             set: { if !$0 { model.lastError = nil } })) {
+                if model.accessRequired && !model.engineLocked {
+                    Button(t("로컬로 전환", "Use on-device engine")) { model.switchToLocal() }
+                }
                 Button(t("확인", "OK")) { model.lastError = nil }
             } message: { Text(model.lastError ?? "") }
     }

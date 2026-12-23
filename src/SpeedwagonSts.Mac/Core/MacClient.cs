@@ -21,6 +21,7 @@ internal sealed class MacClient
 
     public MacClient()
     {
+        NormalizeEngine(_settings);
         _host.Settings = _settings.Local;
         _captions = new CaptionRelay(_host.TranslateCaptionAsync,
             (row, code, text) => Post("caption", new { row, code, text }));
@@ -34,12 +35,12 @@ internal sealed class MacClient
     };
     readonly Channel<string> _requests = Channel.CreateUnbounded<string>();
     readonly Dictionary<int, InterpreterPipeline> _running = [];
-    readonly Dictionary<int, Guid> _single = [];
+    readonly Dictionary<int, (Guid Group, bool Single)> _starts = [];
     readonly LocalEngineHost _host = new();
     readonly Dictionary<string, CancellationTokenSource> _jobs = [];
     AppSettings _settings = AppSettings.Load();
     string? _browserToken;
-    bool Korean => CultureInfo.CurrentUICulture.TwoLetterISOLanguageName == "ko";
+    static bool Korean => CultureInfo.CurrentUICulture.TwoLetterISOLanguageName == "ko";
 
     object Installation()
     {
@@ -85,19 +86,21 @@ internal sealed class MacClient
         await foreach (var text in _requests.Reader.ReadAllAsync())
         {
             int id = -1;
+            string action = "";
             try
             {
                 var message = JsonNode.Parse(text)!.AsObject();
                 id = message.Int("id") ?? -1;
-                string action = message.Str("action")!;
+                action = message.Str("action")!;
                 if (message["settings"] is { } settings)
                 {
                     _settings = settings.Deserialize<AppSettings>(Json)!;
+                    NormalizeEngine(_settings);
                     _settings.Save();
                     _host.Settings = _settings.Local;
                     Post("installation", Installation());
                     foreach (var (i, p) in _running)
-                        if (!_single.ContainsKey(i) && (id < 0 || id == i)) p.ApplyLiveSettings(_settings.Pipelines[i]);
+                        if (!_starts[i].Single && (id < 0 || id == i)) p.ApplyLiveSettings(_settings.Pipelines[i]);
                 }
                 switch (action)
                 {
@@ -126,25 +129,51 @@ internal sealed class MacClient
                             message.Str("translation")!, message.Str("to")!, selected, participants,
                             _settings.EngineMode == "local" && _host.IsRunning);
                         break;
-                    case "start": await Start(id, false); break;
-                    case "single": await Start(id, true); break;
+                    case "startAll":
+                        // Resolve the route before opening any input. One denied
+                        // sign-in must not trigger one prompt per direction.
+                        var server = ResolveServer(_settings, Access);
+                        var group = Guid.NewGuid();
+                        for (int i = 0; i < _settings.Pipelines.Count; i++)
+                        {
+                            try { await Start(i, false, server, group); }
+                            catch (Exception ex) { Post("error", ex.Message, i); Post("stopped", null, i); }
+                        }
+                        break;
+                    case "start": await Start(id, false, ResolveServer(_settings, Access)); break;
+                    case "single": await Start(id, true, ResolveServer(_settings, Access)); break;
                     case "finish":
-                        if (_single.TryGetValue(id, out var key) &&
-                            (message.Str("key") == null || message.Str("key") == key.ToString()))
+                        if (_starts.TryGetValue(id, out var started) && started.Single &&
+                            (message.Str("key") == null || message.Str("key") == started.Group.ToString()))
                             await Stop(id, true);
                         break;
+                    case "denied":
+                        // Related directions share credentials. Ignore a delayed failure from a previous run.
+                        if (_starts.TryGetValue(id, out var denied) && message.Str("key") == denied.Group.ToString())
+                        {
+                            foreach (var i in _starts.Where(p => p.Value.Group == denied.Group).Select(p => p.Key).ToArray())
+                                await Stop(i);
+                            Post("accessRequired", message.Str("reason"));
+                        }
+                        break;
                     case "stop":
-                    case "failed": await Stop(id); break;
+                    case "failed":
+                        if (message.Str("key") == null ||
+                            (_starts.TryGetValue(id, out var current) && current.Group.ToString() == message.Str("key")))
+                            await Stop(id);
+                        break;
                     case "flush": _running.GetValueOrDefault(id)?.Flush(); break;
                     case "clear": _running.GetValueOrDefault(id)?.ClearAll(); break;
                     case "account": Account(); break;
                     case "logout":
+                        if (!UsesAccess(_settings)) break;
                         AccessLogin.Logout();
                         CloudflareAccess.Delete();
                         _browserToken = null;
                         Account();
                         break;
                     case "service":
+                        if (!UsesAccess(_settings)) break;
                         CloudflareAccess.Save(message.Str("clientId")!, message.Str("secret")!);
                         Account();
                         break;
@@ -165,8 +194,13 @@ internal sealed class MacClient
             }
             catch (Exception e)
             {
-                Post("error", e.Message, id);
-                if (id >= 0 && !_running.ContainsKey(id)) Post("stopped", null, id);
+                if (action == "startAll")
+                {
+                    for (int i = 0; i < _settings.Pipelines.Count; i++)
+                        if (!_running.ContainsKey(i)) Post("stopped", null, i);
+                }
+                else if (id >= 0 && !_running.ContainsKey(id)) Post("stopped", null, id);
+                Post(e is AccessDeniedException ? "accessRequired" : "error", e.Message, id);
             }
         }
     }
@@ -211,18 +245,34 @@ internal sealed class MacClient
 
     void Account()
     {
+        if (!UsesAccess(_settings)) return;
         var access = Access();
-        Post("account", access?.Email ?? access?.Source ?? "");
+        Post("account", access?.Email ?? access?.Source ?? (Korean ? "저장된 로그인 정보가 없습니다." : "No saved sign-in."));
     }
 
-    ServerApi Server(string url)
+    // A saved URL alone never selects a remote engine.
+    internal static void NormalizeEngine(AppSettings settings)
     {
-        if (!Uri.TryCreate(url.Trim(), UriKind.Absolute, out var uri) ||
+        if (settings.EngineMode != "server") settings.EngineMode = "local";
+        settings.ServerUrl ??= "";
+    }
+
+    internal static bool UsesAccess(AppSettings settings) =>
+        settings.EngineMode == "server" &&
+        Uri.TryCreate(settings.ServerUrl?.Trim(), UriKind.Absolute, out var uri) &&
+        uri.Scheme == "https" && uri.UserInfo.Length == 0 && CloudflareAccess.AppliesTo(uri);
+
+    internal static ServerApi? ResolveServer(AppSettings settings, Func<CloudflareAccess?> readAccess)
+    {
+        if (settings.EngineMode != "server") return null;
+        if (!Uri.TryCreate(settings.ServerUrl?.Trim(), UriKind.Absolute, out var uri) ||
             !(uri.Scheme == "https" || (uri.IsLoopback && uri.Scheme == "http")) || uri.UserInfo.Length > 0)
             throw new InvalidOperationException(Korean ? "HTTPS 서버 주소를 입력하세요." : "Enter an HTTPS server URL.");
-        var access = CloudflareAccess.AppliesTo(uri) ? Access() : null;
-        if (CloudflareAccess.AppliesTo(uri) && access == null)
-            throw new InvalidOperationException(Korean ? "설정에서 Cloudflare Access에 로그인하세요." : "Sign in to Cloudflare Access in Settings.");
+        CloudflareAccess? access = null;
+        if (CloudflareAccess.AppliesTo(uri))
+            access = readAccess() ?? throw new AccessDeniedException(Korean
+                ? "이 서버는 Cloudflare Access 로그인이 필요합니다. 로컬 통역을 사용하거나 설정에서 로그인하세요."
+                : "This server requires Cloudflare Access. Use the on-device engine or open Settings to sign in.");
         return new ServerApi(uri.AbsoluteUri, access);
     }
 
@@ -237,10 +287,11 @@ internal sealed class MacClient
                     await LocalEngineInstaller.InstallAsync(snapshot.Local, progress, ct);
                     break;
                 case "login":
+                    if (!UsesAccess(snapshot)) return;
                     _browserToken = await AccessLogin.LoginAsync(s => Post("log", s), ct);
                     break;
                 case "health":
-                    var api = Server(snapshot.ServerUrl);
+                    if (ResolveServer(snapshot, Access) is not { } api) return;
                     var health = await api.GetHealthAsync(ct);
                     Post("health", health.Summary);
                     if (health.Healthy) Post("voices", (await api.GetVoicesAsync(ct)).Voices);
@@ -259,23 +310,24 @@ internal sealed class MacClient
                     var p = snapshot.Pipelines[m.Int("id")!.Value];
                     bool ko = m.Str("language") == "ko";
                     byte[] audio;
-                    if (snapshot.EngineMode == "local")
+                    var previewServer = ResolveServer(snapshot, Access);
+                    if (previewServer == null)
                     {
                         await _host.EnsureStartedAsync(snapshot.Pipelines.Max(x => x.MaxChunkMs), ct);
                         audio = await Task.Run(() => _host.Synthesize(ko ? "안녕하세요. 통역을 시작합니다." : "Hello. Let's start the meeting.",
                             ko ? "ko" : "en", ko ? p.LocalKoVoice : p.LocalEnVoice).Wav, ct);
                     }
-                    else audio = await Server(snapshot.ServerUrl).GetPreviewAsync(ko ? p.KoVoice : p.EnVoice, ct: ct);
+                    else audio = await previewServer.GetPreviewAsync(ko ? p.KoVoice : p.EnVoice, ct: ct);
                     await ClipPlayer.PlayOnceAsync(audio, AudioDeviceCatalog.PersonalOutput(p.MonitorDeviceId).Id);
                     break;
             }
         }
         catch (OperationCanceledException) when (ct.IsCancellationRequested) { }
-        catch (Exception e) { Post("error", e.Message); }
+        catch (Exception e) { Post(e is AccessDeniedException ? "accessRequired" : "error", e.Message); }
         finally { _requests.Writer.TryWrite(JsonSerializer.Serialize(new { action = "finished", job })); }
     }
 
-    async Task Start(int id, bool single)
+    async Task Start(int id, bool single, ServerApi? server, Guid? group = null)
     {
         if (_running.ContainsKey(id)) return;
         if (_running.Count == 0) _host.BeginConversation();
@@ -286,9 +338,8 @@ internal sealed class MacClient
             settings.MaxChunkMs = 15000;
             settings.VadSilenceMs = Math.Max(650, settings.VadSilenceMs);
         }
-        bool local = _settings.EngineMode == "local";
+        bool local = server == null;
         if (local && !LocalEngineCatalog.IsInstalled(_settings.Local)) throw new InvalidOperationException(Strings.LocalEngineNotInstalled);
-        var server = local ? null : Server(_settings.ServerUrl);
         if (settings.InputKind == InputKind.CaptureDevice)
         {
             var input = AudioDeviceCatalog.Open(settings.InputDeviceId, DataFlow.Capture);
@@ -297,19 +348,23 @@ internal sealed class MacClient
                  settings.MonitorDeviceId == input.Id))
                 throw new InvalidOperationException(Korean ? "같은 가상 장치를 입력과 출력에 사용할 수 없습니다." : "Choose different virtual input and output devices.");
         }
+        var key = group ?? Guid.NewGuid();
+        void Denied(string reason) => _requests.Writer.TryWrite(JsonSerializer.Serialize(new { action = "denied", id, key, reason }));
         var pipeline = new InterpreterPipeline(settings, current => local
             ? new LocalSession(_host, current)
-            : new StsSession(server!.WebSocketUri, () => current().ToConfigMessage(), server.Access));
+            : new StsSession(server!.WebSocketUri, () => current().ToConfigMessage(), server.Access)
+            {
+                AccessRejected = server.Access == null ? null : Denied
+            });
         if (settings.Diagnostics)
             pipeline.Diagnostics = new DiagnosticsRecorder(settings.Name, settings, local, local ? _host.Description : server!.BaseUri.Host);
-        var key = Guid.NewGuid();
         void FinishPhrase() => _requests.Writer.TryWrite(JsonSerializer.Serialize(new { action = "finish", id, key }));
         bool stopping = false;
         void Failed()
         {
             if (stopping) return;
             stopping = true;
-            _requests.Writer.TryWrite(JsonSerializer.Serialize(new { action = "failed", id }));
+            _requests.Writer.TryWrite(JsonSerializer.Serialize(new { action = "failed", id, key }));
         }
         pipeline.Level += (level, muted) => Post("level", new { level, muted, backlog = pipeline.BacklogMs }, id);
         pipeline.Log += text => Post("log", text.Replace("Vulkan", "Metal"), id);
@@ -329,14 +384,14 @@ internal sealed class MacClient
         };
         await pipeline.StartAsync();
         _running.Add(id, pipeline);
-        if (single) _single[id] = key;
+        _starts[id] = (key, single);
         Post("started", new { remote = pipeline.DeliversToOtherParty, folder = pipeline.Diagnostics?.Folder }, id);
     }
 
     async Task Stop(int id, bool finish = false)
     {
         if (!_running.Remove(id, out var pipeline)) return;
-        _single.Remove(id);
+        _starts.Remove(id);
         try
         {
             if (finish)

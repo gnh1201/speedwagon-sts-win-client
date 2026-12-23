@@ -44,7 +44,8 @@ struct SettingsView: View {
             if model.local {
                 LocalSettings(model: model, options: $model.settings.local)
             } else {
-                server.onAppear { model.send("account") }
+                server
+                if model.settings.usesAccess { accessSettings }
             }
             if let error = model.lastError {
                 Text(error).foregroundStyle(.red).textSelection(.enabled)
@@ -56,6 +57,20 @@ struct SettingsView: View {
                 } catch { model.lastError = error.localizedDescription }
             }
         }
+        .onChange(of: model.settings.serverUrl) {
+            model.account = ""
+            model.health = ""
+            clientID = ""
+            secret = ""
+        }
+        .onChange(of: model.local) {
+            if model.local {
+                model.account = ""
+                model.health = ""
+                clientID = ""
+                secret = ""
+            }
+        }
         .formStyle(.grouped).scrollContentBackground(.hidden).padding(8)
         .frame(width: 535, height: 640).background(CaseSurface(radius: 22))
         .tint(Finish.teal).preferredColorScheme(.light)
@@ -63,10 +78,16 @@ struct SettingsView: View {
 
     @ViewBuilder var server: some View {
         Section {
+            Text(t("서버 통역을 시작하면 음성이 아래 서버로 전송됩니다. 이 Mac에서만 통역하려면 로컬을 선택하세요.",
+                   "Server mode sends audio to the server below when interpreting. Choose On device to interpret on this Mac."))
+                .font(.callout).foregroundStyle(.secondary)
             TextField(t("서버 주소", "Server URL"), text: $model.settings.serverUrl).disabled(model.engineLocked)
             Button(t("서버 및 음성 목록 확인", "Check server and voices")) { model.send("health") }.disabled(!model.jobs.isEmpty)
             if !model.health.isEmpty { Text(model.health).font(.caption).textSelection(.enabled) }
         }
+    }
+
+    private var accessSettings: some View {
         Section("Cloudflare Access") {
             if !model.account.isEmpty { Text(model.account) }
             if model.jobs.contains("login") {
@@ -74,6 +95,7 @@ struct SettingsView: View {
                 Button(t("로그인 취소", "Cancel login")) { model.send("cancel", -1, ["job": "login"]) }
             } else {
                 HStack {
+                    Button(t("로그인 상태 확인", "Check sign-in")) { model.send("account") }
                     Button(t("브라우저로 로그인", "Sign in with browser")) { model.send("login") }
                     Button(t("로그아웃 및 토큰 삭제", "Sign out & remove tokens")) { model.send("logout") }
                 }.disabled(model.engineLocked)

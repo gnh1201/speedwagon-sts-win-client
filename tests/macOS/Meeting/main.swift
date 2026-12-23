@@ -48,6 +48,7 @@ import SwiftUI
         return
     }
     try await ConverterChecks.check()
+    try EngineChecks.run(initial)
     try ConferenceChecks.check(initial)
     client.fairyAction()
     send(0, "한 문장")

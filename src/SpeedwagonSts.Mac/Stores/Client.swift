@@ -23,8 +23,12 @@ public typealias SendCommand = @convention(c) (UnsafePointer<CChar>) -> Void
     var progressLabel = ""
     var account = ""
     var health = ""
+    private(set) var accessRequired = false
     var lastError: String? {
-        didSet { if lastError != nil { fairyReaction.show(.teary) } }
+        didSet {
+            accessRequired = false
+            if lastError != nil { fairyReaction.show(.teary) }
+        }
     }
     var inputs = [Device]()
     var outputs = [Device]()
@@ -40,7 +44,9 @@ public typealias SendCommand = @convention(c) (UnsafePointer<CChar>) -> Void
         links = BoardLinks(frame)
         languages = initial.languages ?? []
         self.callback = callback
-        settings = initial.settings
+        var saved = initial.settings
+        if saved.engineMode != "server" { saved.engineMode = "local" }
+        settings = saved
         korean = initial.korean
         voices = initial.voices
         installation = initial.installation
@@ -48,7 +54,7 @@ public typealias SendCommand = @convention(c) (UnsafePointer<CChar>) -> Void
         refresh()
     }
 
-    var local: Bool { settings.engineMode == "local" }
+    var local: Bool { settings.engineMode != "server" }
     var needsModels: Bool { local && installation.count > 0 }
     var locked: Bool { !sessions.isEmpty || !jobs.isEmpty }
     var selected: Int { selection ?? -1 }
@@ -66,11 +72,13 @@ public typealias SendCommand = @convention(c) (UnsafePointer<CChar>) -> Void
     }
 
     func send(_ action: String, _ id: Int = -1, _ fields: [String: Any] = [:]) {
+        if action == "health" && local { return }
+        if ["account", "login", "service", "logout"].contains(action) && !settings.usesAccess { return }
         var message = fields
         message["action"] = action
         message["id"] = id
         do {
-            if ["save", "start", "single", "install", "preview", "health", "offerCaptions"].contains(action) {
+            if ["save", "start", "startAll", "single", "install", "preview", "health", "offerCaptions"].contains(action) {
                 message["settings"] = try JSONSerialization.jsonObject(with: JSONEncoder().encode(settings))
             }
             let data = try JSONSerialization.data(withJSONObject: message)
@@ -112,11 +120,23 @@ public typealias SendCommand = @convention(c) (UnsafePointer<CChar>) -> Void
         send("replay", -1, ["text": line.text, "language": line.language.hasSuffix("ko") ? "ko" : "en", "monitor": monitor ?? ""])
     }
 
-    func start(_ id: Int) {
-        guard sessions[id] == nil else { return }
+    func switchToLocal() {
+        guard !engineLocked else { return }
+        settings.engineMode = "local"
+        health = ""
+        account = ""
+        lastError = nil
+    }
+
+    private func prepareStart(_ ids: [Int]) {
         fairyReaction.show(.focused)
         if conversation == nil { conversation = ConversationSpan() }
-        sessions[id] = Session()
+        for id in ids { sessions[id] = Session() }
+    }
+
+    func start(_ id: Int) {
+        guard sessions[id] == nil else { return }
+        prepareStart([id])
         send("start", id)
     }
 
@@ -128,7 +148,8 @@ public typealias SendCommand = @convention(c) (UnsafePointer<CChar>) -> Void
     func toggleAll() {
         if sessions.isEmpty {
             selection = -1
-            for id in settings.pipelines.indices { start(id) }
+            prepareStart(Array(settings.pipelines.indices))
+            send("startAll")
         } else {
             for id in Array(sessions.keys) { stop(id) }
         }
@@ -194,9 +215,14 @@ public typealias SendCommand = @convention(c) (UnsafePointer<CChar>) -> Void
             sessions[id]?.level = fields["level"] as? Double ?? 0
             sessions[id]?.muted = fields["muted"] as? Bool ?? false
             sessions[id]?.backlog = fields["backlog"] as? Int ?? 0
-        case "account": account = text
+        case "account": if settings.usesAccess { account = text }
+        case "accessRequired":
+            guard !local else { return }
+            log(text)
+            lastError = text
+            accessRequired = settings.usesAccess
         case "voices": voices = decode([String: [Voice]].self) ?? voices
-        case "health": health = text
+        case "health": if !local { health = text }
         case "log": log(text)
         case "error": log(text); lastError = text
         case "event": event(id, fields)

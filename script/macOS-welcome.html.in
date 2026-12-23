@@ -29,6 +29,7 @@ h1{font-size:29px}header{margin-bottom:18px}span{margin-right:7px}nav a{padding:
 <article><header><b>Speedwagon STS · @VERSION@</b><h1>Mac에서 통역 시작하기</h1>
 <small>Apple Silicon · macOS 14 이상 · 로컬 개발용 임시 서명 · Apple 공증 미적용</small>
 <p>압축을 풀고 <b>Speedwagon STS.app</b>을 여세요. 왼쪽 위 메뉴에서 <b>엔진 설정 → 로컬 → 다운로드</b>로 모델을 설치합니다. 창 위의 요정을 눌러 한 문장 통역으로 먼저 인사해 보세요.</p>
+<p>로컬 통역에는 로그인이 필요 없습니다. 서버 로그인 안내가 나오면 <b>로컬로 전환</b>을 누른 뒤 다시 시작하세요.</p>
 <p>통역은 설치 후 오프라인으로 가능합니다. 환율 조회와 인터넷 링크 공유는 네트워크를 사용합니다. 서버 모드를 고르면 음성이 설정한 서버로 전송됩니다.</p>
 <small>예시 회의와 가상 참가자로 캡처한 화면입니다. 그림을 누르면 크게 볼 수 있습니다.</small></header>
 <section id="conversation">

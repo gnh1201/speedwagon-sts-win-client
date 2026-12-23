@@ -5,6 +5,13 @@ struct ClientConfiguration: Codable, Equatable {
     var serverUrl, uiLanguage, engineMode: String
     var local: LocalOptions
     var pipelines: [Direction]
+
+    var usesAccess: Bool {
+        guard engineMode == "server",
+              let url = URL(string: serverUrl.trimmingCharacters(in: .whitespacesAndNewlines)),
+              url.scheme?.lowercased() == "https", url.user == nil, url.password == nil else { return false }
+        return url.host?.lowercased() == "speedwagon-sts.catswords.net"
+    }
 }
 
 struct LocalOptions: Codable, Equatable {

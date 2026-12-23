@@ -22,6 +22,8 @@ The build includes the .NET runtime and uses an ad hoc signature. If the app fro
 3. For a video, select **Input → Audio → One app**, choose your browser, set **English → Korean** and **Captions only**, then start that direction. Allow screen and system audio recording when macOS asks.
 4. For a meeting, select the input and output devices for each direction before choosing **Start all**. Use headphones to avoid feeding speech back into the microphone.
 
+**On device** is the default. If the saved engine is **Server** and a sign-in prompt appears, select **Use on-device engine** or change the engine in Settings. Start interpretation again when ready. The local engine does not require a Cloudflare login.
+
 ## During a meeting
 
 - **Mini** floats the latest captions over other windows. **Convert** (⇧⌘U) shows measurements and dated currency estimates. Refreshing exchange rates uses the network.
